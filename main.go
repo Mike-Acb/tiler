@@ -63,6 +63,8 @@ func initConf(cfgFile string) {
 	viper.SetDefault("task.workers", 4)
 	viper.SetDefault("task.savepipe", 1)
 	viper.SetDefault("task.timedelay", 0)
+	viper.SetDefault("task.blockmaxwait", 360) // 直连被封后最多等多少分钟，超过则放弃
+	viper.SetDefault("task.maxfailrate", 0.001)
 }
 
 type TileData struct {
@@ -210,7 +212,11 @@ func main() {
 	}
 	task := NewTask(layers, tm)
 	fmt.Println(task.workerCount)
-	task.Download()
+	err = task.Download()
 	secs := time.Since(start).Seconds()
+	if err != nil {
+		log.Errorf("下载失败（%.3fs）: %s", secs, err)
+		os.Exit(1)
+	}
 	log.Printf("\n%.3fs finished...", secs)
 }

@@ -54,6 +54,9 @@ type Task struct {
 	savingpipe         chan Tile
 	tileSet            Set
 	outformat          string
+	breaker            *blockBreaker // 直连时 IP 被封的熔断器
+	maxFailRate        float64       // 失败瓦片占实际请求数的上限，超过则下载以失败结束
+	attempted, failed  atomic.Int64  // 实际发出请求的瓦片数、最终下载失败的瓦片数（404 不算失败）
 }
 
 // NewTask 创建下载任务
@@ -93,6 +96,8 @@ func NewTask(layers []Layer, m TileMap) *Task {
 	task.tileSet = Set{M: make(maptile.Set)}
 
 	task.outformat = viper.GetString("output.format")
+	task.breaker = newBlockBreaker(blockWindow, blockMinSamples, blockRatio, time.Duration(viper.GetInt("task.blockmaxwait"))*time.Minute)
+	task.maxFailRate = viper.GetFloat64("task.maxfailrate")
 	return &task
 }
 
@@ -273,7 +278,7 @@ func fetchTile(tileURL string) ([]byte, error) {
 			triggerProxySwitch("请求失败")
 			return nil, fmt.Errorf("%w: 发送请求失败: %v", errProxy, err)
 		}
-		return nil, fmt.Errorf("发送请求失败: %w", err)
+		return nil, fmt.Errorf("%w，发送请求失败: %v", errNetwork, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 404 {
@@ -283,6 +288,9 @@ func fetchTile(tileURL string) ([]byte, error) {
 		triggerProxySwitch(strconv.Itoa(resp.StatusCode))
 		return nil, fmt.Errorf("%w: 状态码 %d", errProxy, resp.StatusCode)
 	}
+	if !usingProxy() && isBlockStatus(resp.StatusCode) {
+		return nil, fmt.Errorf("%w，状态码: %d", errBlocked, resp.StatusCode)
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("状态码: %d", resp.StatusCode)
 	}
@@ -291,7 +299,7 @@ func fetchTile(tileURL string) ([]byte, error) {
 		if usingProxy() { // 换代理时旧连接被掐断（unexpected EOF），重试即可，不用再通知切换
 			return nil, fmt.Errorf("%w: 读取响应失败: %v", errProxy, err)
 		}
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+		return nil, fmt.Errorf("%w，读取响应失败: %v", errNetwork, err)
 	}
 	if len(body) == 0 {
 		return nil, nil
@@ -347,6 +355,20 @@ var proxySwitchPath = "/tmp/proxy/switch"
 
 // errProxy 表示请求坏在代理上（代理过期、认证失效、被封），换代理后重试即可。
 var errProxy = errors.New("代理不可用")
+
+// 熔断参数：最近 blockWindow 次直连请求（至少 blockMinSamples 次）里被限制的占比达到 blockRatio 就暂停下载等解封。
+// 平时天地图零星 418 约 5%，20 次里过半的概率可以忽略，不会误触发。
+const (
+	blockWindow     = 50
+	blockMinSamples = 20
+	blockRatio      = 0.5
+)
+
+// maxBlockRetries 是直连时单张瓦片被零星限制或遇到网络错误后的重试次数（间隔 2s、4s、6s…）。
+const maxBlockRetries = 3
+
+// blockRetryDelay 是重试间隔的基数（测试里调小）。
+var blockRetryDelay = 2 * time.Second
 
 // maxProxyRetries 是单张瓦片因代理失败而重试的次数；短效代理约 1 分钟一换，换的间隙会有少量请求失败。
 const maxProxyRetries = 5
@@ -408,16 +430,21 @@ func (task *Task) tileFetcher(mt maptile.Tile, url string) {
 	}
 	tileURL := prep(mt, url)
 
+	task.attempted.Add(1)
 	var body []byte
 	var err error
-	for attempt := 0; ; attempt++ {
-		waitForProxy()
-		body, err = fetchTile(tileURL)
-		if !errors.Is(err, errProxy) || attempt >= maxProxyRetries {
-			break
+	if usingProxy() {
+		for attempt := 0; ; attempt++ {
+			waitForProxy()
+			body, err = fetchTile(tileURL)
+			if !errors.Is(err, errProxy) || attempt >= maxProxyRetries {
+				break
+			}
+			// 给边车时间收到切换通知、摘掉 ready，waitForProxy 再等新代理就绪
+			time.Sleep(3 * time.Second)
 		}
-		// 给边车时间收到切换通知、摘掉 ready，waitForProxy 再等新代理就绪
-		time.Sleep(3 * time.Second)
+	} else {
+		body, err = task.fetchDirect(tileURL)
 	}
 	if errors.Is(err, errNotFound) {
 		log.Debugf("nil tile %v (404)", mt)
@@ -430,6 +457,7 @@ func (task *Task) tileFetcher(mt maptile.Tile, url string) {
 		return
 	}
 	if err != nil {
+		task.failed.Add(1)
 		log.Errorf("tile(z:%d, x:%d, y:%d) 下载失败: %s", mt.Z, mt.X, mt.Y, err)
 		return
 	}
@@ -438,6 +466,7 @@ func (task *Task) tileFetcher(mt maptile.Tile, url string) {
 		return
 	}
 	if err := validateTileData(task.TileMap.Format, body); err != nil {
+		task.failed.Add(1)
 		log.Errorf("tile(z:%d, x:%d, y:%d) 数据校验失败: %s", mt.Z, mt.X, mt.Y, err)
 		return
 	}
@@ -483,6 +512,9 @@ func (task *Task) downloadLayer(layer Layer) {
 		existing = newTileIndex(task.File, layer.Zoom, string(task.TileMap.Format))
 	}
 	for tile := range tilelist {
+		if task.breaker.givenUp() {
+			break
+		}
 		// 文件模式下，已存在的 tile 直接跳过，不走 sleep 和 worker
 		if existing != nil {
 			if existing.has(tile.X, tile.Y) {
@@ -520,8 +552,8 @@ func (task *Task) downloadLayer(layer Layer) {
 	bar.FinishPrint(fmt.Sprintf("Task %s Zoom %d finished ~", task.ID, layer.Zoom))
 }
 
-// Download 开启下载任务
-func (task *Task) Download() {
+// Download 开启下载任务；失败瓦片过多或封禁太久放弃时返回错误，且不写 .done
+func (task *Task) Download() error {
 	//g orb.Geometry, minz int, maxz int
 	task.Bar = pb.New64(task.Total).Prefix("Task : ").Postfix("\n")
 	// task.Bar.SetRefreshRate(10 * time.Second)
@@ -536,16 +568,65 @@ func (task *Task) Download() {
 		}
 		os.MkdirAll(task.File, os.ModePerm)
 		if err := task.writeFileMetadata(); err != nil {
-			log.Errorf("写入文件瓦片元数据失败: %s", err)
-			return
+			return fmt.Errorf("写入文件瓦片元数据失败: %w", err)
 		}
 	}
 	go task.savePipe()
 	for _, layer := range task.Layers {
+		if task.breaker.givenUp() {
+			break
+		}
 		task.downloadLayer(layer)
 	}
 	task.Bar.FinishPrint(fmt.Sprintf("Task %s finished ~", task.ID))
 
+	if err := task.checkResult(); err != nil {
+		return err
+	}
 	outdir := viper.GetString("output.directory")
 	os.WriteFile(filepath.Join(outdir, ".done"), []byte("done"), 0644)
+	return nil
+}
+
+// checkResult 汇总下载结果：封禁放弃、或失败瓦片占比超过 maxFailRate 都算失败，
+// 下载容器以非零退出，同一个 Job 里的自动打包就不会用不完整的目录覆盖线上 pmtiles。
+func (task *Task) checkResult() error {
+	attempted, failed := task.attempted.Load(), task.failed.Load()
+	rate := 0.0
+	if attempted > 0 {
+		rate = float64(failed) / float64(attempted)
+	}
+	log.Infof("下载结束：实际请求 %d 张，失败 %d 张（%.3f%%），失败上限 %.3f%%", attempted, failed, rate*100, task.maxFailRate*100)
+	if task.breaker.givenUp() {
+		return errGaveUp
+	}
+	if rate > task.maxFailRate {
+		return fmt.Errorf("失败瓦片占比 %.3f%% 超过上限 %.3f%%，重新下载可补齐缺失的瓦片", rate*100, task.maxFailRate*100)
+	}
+	return nil
+}
+
+// fetchDirect 直连下载一张瓦片：被限制或网络出错时先短暂退避重试；限制多到触发熔断，就停在 wait 处等解封后再试，
+// 熔断期间的等待不计入重试次数，所以被封期间卡住的瓦片恢复后会接着补上。
+func (task *Task) fetchDirect(tileURL string) ([]byte, error) {
+	retries := 0
+	for {
+		if !task.breaker.wait() {
+			return nil, errGaveUp
+		}
+		body, err := fetchTile(tileURL)
+		blocked := errors.Is(err, errBlocked)
+		open := task.breaker.record(blocked, tileURL)
+		if !blocked && !errors.Is(err, errNetwork) {
+			return body, err
+		}
+		if blocked && open {
+			continue // 已熔断：回到 wait 等解封，这次不计入重试
+		}
+		if retries >= maxBlockRetries {
+			return body, err
+		}
+		retries++
+		time.Sleep(time.Duration(retries) * blockRetryDelay)
+	}
 }
