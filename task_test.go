@@ -7,6 +7,8 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/paulmach/orb"
+	"github.com/paulmach/orb/maptile"
 )
 
 func encodedImage(t *testing.T, format string) []byte {
@@ -68,6 +71,46 @@ func TestValidateTileDataRejectsMismatchedImageFormat(t *testing.T) {
 	err := validateTileData(JPG, encodedImage(t, PNG))
 	if err == nil {
 		t.Fatal("expected PNG response to be rejected as a JPEG tile")
+	}
+}
+
+func TestIsNoImagery(t *testing.T) {
+	for _, c := range []struct {
+		format, body string
+		want         bool
+	}{{JPG, PNG, true}, {"jpeg", PNG, true}, {JPG, JPG, false}, {PNG, PNG, false}, {WEBP, PNG, false}} {
+		if got := isNoImagery(c.format, encodedImage(t, c.body)); got != c.want {
+			t.Errorf("format=%s body=%s: got %v, want %v", c.format, c.body, got, c.want)
+		}
+	}
+	if isNoImagery(JPG, []byte("<!doctype html><title>rate limited</title>")) {
+		t.Error("HTML 不是占位图，应当仍按校验失败处理")
+	}
+}
+
+// JPEG 影像图层拿到 PNG 占位图：写空标记、不算失败，和 404 一样。
+func TestTileFetcherMarksNoImagery(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	placeholder := encodedImage(t, PNG)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpg")
+		w.Write(placeholder)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	task := &Task{File: dir, TileMap: TileMap{Format: JPG}, workers: make(chan maptile.Tile, 1), breaker: testBreaker(2, 0, nil)}
+	task.workers <- maptile.New(1, 2, 3)
+	task.tileWG.Add(1)
+	task.tileFetcher(maptile.New(1, 2, 3), srv.URL+"/{z}/{x}/{y}")
+
+	fi, err := os.Stat(filepath.Join(dir, "3", "1", "2."+JPG))
+	if err != nil || fi.Size() != 0 {
+		t.Fatalf("应写 0 字节标记文件: fi=%v err=%v", fi, err)
+	}
+	if task.failed.Load() != 0 || task.attempted.Load() != 1 {
+		t.Fatalf("占位图不应算失败: attempted=%d failed=%d", task.attempted.Load(), task.failed.Load())
 	}
 }
 

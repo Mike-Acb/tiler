@@ -347,6 +347,27 @@ func validateTileData(format string, body []byte) error {
 
 var errNotFound = errors.New("404")
 
+// isNoImagery 判断 JPEG 影像图层是否拿到了「无影像」占位图：天地图在没有影像的地方（如海面的高层级）
+// 仍回 200，内容却是一张写着「该区域无影像」的 PNG。这种瓦片不保存，和 404 一样记空标记。
+func isNoImagery(format string, body []byte) bool {
+	switch strings.ToLower(format) {
+	case JPG, "jpeg":
+		return http.DetectContentType(body) == "image/png"
+	}
+	return false
+}
+
+// markEmpty 为没有数据的瓦片写 0 字节标记文件，下次下载直接跳过，打包时剔除；mbtiles 模式不记。
+func (task *Task) markEmpty(mt maptile.Tile) {
+	if task.outformat == "mbtiles" {
+		return
+	}
+	dir := filepath.Join(task.File, fmt.Sprintf(`%d`, mt.Z), fmt.Sprintf(`%d`, mt.X))
+	os.MkdirAll(dir, os.ModePerm)
+	emptyFile := filepath.Join(dir, fmt.Sprintf(`%d.%s`, mt.Y, task.TileMap.Format))
+	os.WriteFile(emptyFile, []byte{}, os.ModePerm)
+}
+
 // lastProxySwitch 是上次通知换代理的时间（UnixNano），用来做 10 秒内只通知一次。
 var lastProxySwitch atomic.Int64
 
@@ -448,12 +469,7 @@ func (task *Task) tileFetcher(mt maptile.Tile, url string) {
 	}
 	if errors.Is(err, errNotFound) {
 		log.Debugf("nil tile %v (404)", mt)
-		if task.outformat != "mbtiles" {
-			dir := filepath.Join(task.File, fmt.Sprintf(`%d`, mt.Z), fmt.Sprintf(`%d`, mt.X))
-			os.MkdirAll(dir, os.ModePerm)
-			emptyFile := filepath.Join(dir, fmt.Sprintf(`%d.%s`, mt.Y, task.TileMap.Format))
-			os.WriteFile(emptyFile, []byte{}, os.ModePerm)
-		}
+		task.markEmpty(mt)
 		return
 	}
 	if err != nil {
@@ -463,6 +479,11 @@ func (task *Task) tileFetcher(mt maptile.Tile, url string) {
 	}
 	if body == nil {
 		log.Warnf("nil tile %v ~", mt)
+		return
+	}
+	if isNoImagery(task.TileMap.Format, body) {
+		log.Debugf("tile(z:%d, x:%d, y:%d) 该处无影像（返回 PNG 占位图），按 404 处理", mt.Z, mt.X, mt.Y)
+		task.markEmpty(mt)
 		return
 	}
 	if err := validateTileData(task.TileMap.Format, body); err != nil {
