@@ -1,0 +1,9 @@
+{
+  "id": "esri-wayback-3692",
+  "title": "Esri Wayback 影像（2026-11-18）",
+  "group": "Esri",
+  "configMap": "tiler-config-esri-wayback-3692",
+  "geojsonConfigMap": "tiler-geojson-esri-wayback",
+  "minioPath": "map/esri",
+  "proxy": false
+}

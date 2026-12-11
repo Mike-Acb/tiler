@@ -1,0 +1,16 @@
+[output]
+  format = "file"
+  directory = "/data/output"
+[task]
+  workers = 4
+[tm]
+  name = "esri-wayback-3692"
+  min = 6
+  max = 6
+  format = "jpg"
+  schema = "xyz"
+  url = "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/3692/{z}/{y}/{x}"
+  [[lrs]]
+    min = 6
+    max = 6
+    geojson = "/app/geojson/wayback-center.geojson"

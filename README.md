@@ -43,6 +43,12 @@ A well-polished tile downloader
 参照配置文件中的示例url更改为想要下载的地图地址，即可启动下载任务~
 > 例如: url = "http://mt0.google.com/vt/lyrs=s&x={x}&y={y}&z={z}" ,地址中瓦片的xyz使用{x}{y}{z}代替，其他保持不变。
 
+### Esri Wayback 影像
+
+[示例配置](examples/esri-wayback-3692/)固定使用 2026-11-18 发布的 Wayback 版本 `3692`，初始范围覆盖一张 z6 瓦片。
+首次接入控制台时，在控制台使用的命名空间创建目录中定义的两个 ConfigMap，再将 `layer.json` 的对象加入控制台 `layers.json` 的 `layers` 数组。
+有图层配置后，可以在控制台圈选新区域和下载层级。Esri 的离线使用授权以[图层条款](https://www.arcgis.com/home/item.html?id=83b1b21c156f4c62a6dc0d90b088879c)为准。
+
 ## 谷歌地图说明
 - 影像层
   谷歌影像，分有偏移和无偏移两种，下载国内有偏移的影像需要在连接中加地区字段，如下为大陆地区偏移影像
