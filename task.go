@@ -263,7 +263,12 @@ func fetchTile(tileURL string) ([]byte, error) {
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
+			origin := via[0].URL
+			if len(via) >= 10 || req.Response.StatusCode != http.StatusMovedPermanently ||
+				req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+				return http.ErrUseLastResponse
+			}
+			return nil
 		},
 	}
 	req, err := http.NewRequest("GET", tileURL, nil)
